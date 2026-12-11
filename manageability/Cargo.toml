@@ -8,7 +8,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-patina = { version = "23.3.5" }
+patina = { version = "24.6.0", features = ["alloc"] }
 log = { version = "0.4", default-features = false }
 spin = { version = "0.12", default-features = false, features = ["mutex", "spin_mutex"] }
 
@@ -22,4 +22,4 @@ test-runner = []
 workspace = true
 
 [dev-dependencies]
-patina = { version = "23.3.5", features = ["mockall"] }
+patina = { version = "24.6.0", features = ["mockall"] }

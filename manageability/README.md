@@ -14,6 +14,44 @@ Register `IpmiProtocolInstaller::new()` as well when C drivers need `IPMI_PROTOC
 `IntoComponent` trait. Configuration follows the platform-owned, opt-in model of Patina's `CpuInfo`; it requires
 neither changes to DXE Core nor a PEI IPMI HOB.
 
+Use Patina 24.6 or newer within the 24.x series for both the platform and this component. Patina 23 service and component
+types are not interchangeable with Patina 24 types.
+
+### DXE Core component registration
+
+Add the component crate to the platform's dependencies (adjust the local path as needed):
+
+```toml
+[dependencies]
+patina = { version = "24.6.0" }
+patina_dxe_core = { version = "24.6.0" }
+patina_manageability = { path = "../patina-components/manageability" }
+```
+
+In the platform binary, implement `ManageabilityInfo` as shown below, then register the provider and Rust consumers
+in the platform's existing `ComponentInfo::components` implementation. The following wiring belongs in the platform
+crate, which depends on `patina_dxe_core`:
+
+```rust,ignore
+use patina_dxe_core::{Add, Component, ComponentInfo};
+use patina_manageability::{ManageabilityComponent, IpmiProtocolInstaller};
+
+impl ComponentInfo for Platform {
+    fn components(mut add: Add<Component>) {
+        // Keep the platform's other components here too.
+        add.component(ManageabilityComponent::<Platform>::new());
+        add.component(DeviceIdConsumer);
+        // Optional: only for existing C/UEFI IPMI clients.
+        add.component(IpmiProtocolInstaller::new());
+    }
+}
+```
+
+`DeviceIdConsumer` is defined in the Rust command API example below. Rust consumers use the injected service directly;
+they do not locate `IPMI_PROTOCOL`, construct an `IpmiService`, or register the service themselves. The provider publishes
+the service only after discovery and ExitBootServices notification registration succeed. The dispatcher waits for
+the provider's timer, event, and protocol service dependencies, and then for `Service<dyn Ipmi>` before running consumers.
+
 ### KCS example
 
 ```rust,no_run
@@ -125,19 +163,20 @@ The controller must be reacquired for DXE; the PEI SMBus PPI is not a usable DXE
 | Dependency | Required availability and effect |
 |------------|----------------------------------|
 | Allocator | Must be initialized before dispatch: configuration, transports, and boot-lifetime services allocate memory. |
-| `StandardBootServices` | Patina's initialized boot services are required for duplicate-provider lookup and the ExitBootServices event; the installer also needs protocol installation. |
+| `Service<dyn EventServices>` | Supplied by DXE Core; registers the ExitBootServices callback using Patina's closure-based event API. |
+| `Service<dyn ProtocolServices>` | Supplied by DXE Core; checks for a competing IPMI provider without dereferencing its interface. The optional installer also uses it to publish the C protocol. |
 | `Service<dyn ArchTimerFunctionality>` | Hard dependency of the provider, supplied through Patina storage. No EFI timer architectural protocol or `Stall` lookup is used. The timer must advance, have nonzero frequency, count upward, and expose range `0..=u64::MAX`; unsupported layouts fail explicitly. |
 | KCS/BT/SMIC registers | Platform-owned, decoded I/O or mapped MMIO; no additional UEFI transport protocol is required by these backends. |
 | SSIF/IPMB controller | A platform adapter must be ready when `ManageabilityInfo::config()` runs. A polling controller implementation can avoid DXE protocol dependencies; an adapter wrapping SMBus/I2C protocols cannot run before those providers exist. |
 | Logger | Configure firmware logging before dispatch to retain initialization and per-endpoint diagnostics. |
-| `IpmiProtocolInstaller` | Depends on `Service<dyn Ipmi>` and boot services. It publishes the unchanged `IPMI_PROTOCOL` only after discovery succeeds. |
+| `IpmiProtocolInstaller` | Depends on `Service<dyn Ipmi>` and `Service<dyn ProtocolServices>`. It publishes the unchanged `IPMI_PROTOCOL` only after discovery succeeds. |
 
 Register the provider and optional installer in the platform's early component list, before consumers. Patina
-dependency injection still requires initialized boot services and the architectural timer service; list order
+dependency injection still requires the core event, protocol, and architectural timer services; list order
 does not bypass these prerequisites. Platform-only backend dependencies are not automatically tracked by the
 provider's entry-point signature. If an adapter needs a later protocol, arrange its readiness before dispatch
 or choose an early polling backend; acquisition errors must be returned, not hidden by fallback configuration.
-The normal order is core allocator/boot-services/timer readiness, platform hardware readiness, discovery and Rust
+The normal order is core allocator/event/protocol/timer readiness, platform hardware readiness, discovery and Rust
 service publication, C protocol installation, then consumers. No runtime services, PCI enumeration, SMBIOS,
 ACPI, or existing IPMI protocol is required for a directly configured KCS interface.
 
@@ -330,12 +369,29 @@ If a BMC explicitly reports that the capabilities command is unsupported, the tr
 Consumers request `Service<dyn Ipmi>` through Patina dependency injection:
 
 ```rust,no_run
-use patina::component::service::Service;
-use patina_manageability::{Error, Ipmi, Request, Response};
+use patina::{
+    component::{component, service::Service},
+    error::EfiError,
+};
+use patina_manageability::{Error, Ipmi, Request};
 
-fn device_id(ipmi: Service<dyn Ipmi>) -> Result<Response, Error> {
-    let mut payload = [0u8; 32];
-    ipmi.submit(Request { netfn: 0x06, lun: 0, command: 0x01, data: &[] }, &mut payload)
+pub struct DeviceIdConsumer;
+
+#[component]
+impl DeviceIdConsumer {
+    fn entry_point(self, ipmi: Service<dyn Ipmi>) -> Result<(), EfiError> {
+        let mut payload = [0u8; 32];
+        let response = ipmi.submit(
+            Request { netfn: 0x06, lun: 0, command: 0x01, data: &[] },
+            &mut payload,
+        )?;
+        if response.completion_code != 0 {
+            log::error!("Get Device ID failed: {:#x}", response.completion_code);
+            return Err(Error::Completion(response.completion_code).into());
+        }
+        log::info!("BMC device ID payload: {:02x?}", &payload[..response.data_len]);
+        Ok(())
+    }
 }
 ```
 
@@ -382,6 +438,7 @@ cargo check -p patina_manageability --target aarch64-unknown-uefi --features ci_
 cargo fmt --all -- --check
 ```
 
-Host tests use scripted registers and bus backends to validate wire ordering, framing, discovery, selection, timeouts,
+Host tests verify Patina component dispatch, service dependency injection into a Rust consumer, and shutdown at
+ExitBootServices. They also use scripted registers and bus backends to validate wire ordering, framing, discovery, selection, timeouts,
 malformed data, checksums, and protocol-buffer behavior. They do not certify hardware interoperability. QEMU and
 physical-platform validation, including platform SSIF/IPMB controller adapters, are required before production use.

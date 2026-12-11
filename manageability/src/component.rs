@@ -12,17 +12,21 @@ use core::marker::PhantomData;
 use patina::{
     component::{
         Storage, component,
-        service::{Service, perf_timer::ArchTimerFunctionality},
+        service::{
+            Service,
+            perf_timer::ArchTimerFunctionality,
+            uefi_services::{
+                event::{EventServices, EventServicesExt},
+                protocol::{ProtocolError, ProtocolServices, ProtocolServicesExt},
+                tpl::Tpl,
+            },
+        },
     },
     error::EfiError,
     standard::efi,
-    uefi::{
-        boot_services::{BootServices, StandardBootServices, tpl::Tpl},
-        event::EventType,
-    },
 };
 
-/// Early-DXE provider; requires boot services, an allocator, and an architectural timer service.
+/// Early-DXE provider; requires an allocator and Patina timer, event, and protocol services.
 pub struct ManageabilityComponent<P: ManageabilityInfo>(PhantomData<P>);
 
 impl<P: ManageabilityInfo> Default for ManageabilityComponent<P> {
@@ -63,12 +67,10 @@ impl Clock for ArchClock {
     }
 }
 
-fn ensure_no_provider(bs: &impl BootServices) -> Result<(), EfiError> {
-    // SAFETY: Locate without constructing a mutable Rust reference to a foreign
-    // provider. The interface is never dereferenced.
-    match unsafe { bs.locate_protocol_unchecked(&IPMI_PROTOCOL_GUID.0, core::ptr::null_mut()) } {
+fn ensure_no_provider(protocols: &dyn ProtocolServices) -> Result<(), EfiError> {
+    match protocols.locate_interface(IPMI_PROTOCOL_GUID) {
         Ok(_) => Err(EfiError::AlreadyStarted),
-        Err(efi::Status::NOT_FOUND) => Ok(()),
+        Err(ProtocolError::NotFound) => Ok(()),
         Err(error) => Err(error.into()),
     }
 }
@@ -78,20 +80,21 @@ impl<P: ManageabilityInfo> ManageabilityComponent<P> {
     fn entry_point(
         self,
         timer: Service<dyn ArchTimerFunctionality>,
-        bs: StandardBootServices,
+        events: Service<dyn EventServices>,
+        protocols: Service<dyn ProtocolServices>,
         storage: &mut Storage,
     ) -> Result<(), EfiError> {
         let result = (|| {
             if storage.get_service::<dyn Ipmi>().is_some() {
                 return Err(EfiError::AlreadyStarted);
             }
-            ensure_no_provider(&bs)?;
+            ensure_no_provider(*protocols)?;
             let config = P::config()?;
             let clock = ArchClock::new(timer)?;
             let service = Box::new(IpmiService::discover(config, Box::new(clock))?);
             // Callback and Rust service share a boot-lifetime allocation.
             let service: &'static IpmiService = Box::leak(service);
-            register_exit(&bs, service)?;
+            register_exit(*events, service)?;
             storage.add_service(service);
             Ok(())
         })();
@@ -109,28 +112,22 @@ impl IpmiProtocolInstaller {
         Self
     }
 
-    fn entry_point(self, service: Service<dyn Ipmi>, bs: StandardBootServices) -> Result<(), EfiError> {
+    fn entry_point(self, service: Service<dyn Ipmi>, protocols: Service<dyn ProtocolServices>) -> Result<(), EfiError> {
         let result = (|| {
-            ensure_no_provider(&bs)?;
-            bs.install_protocol_interface(None, ProtocolWrapper::new(service))?;
+            ensure_no_provider(*protocols)?;
+            protocols.install_protocol(None, ProtocolWrapper::new(service))?;
             Ok(())
         })();
         result.inspect_err(|error| log::error!("IPMI protocol installation failed: {error:?}"))
     }
 }
 
-extern "efiapi" fn stop_on_exit(_event: efi::Event, service: &'static IpmiService) {
-    service.stop();
-}
-
-fn register_exit(bs: &impl BootServices, service: &'static IpmiService) -> Result<(), EfiError> {
-    if let Err(error) = bs.create_event_ex(
-        EventType::NOTIFY_SIGNAL,
-        Tpl::NOTIFY,
-        Some(stop_on_exit),
-        service,
-        &efi::EVENT_GROUP_EXIT_BOOT_SERVICES,
-    ) {
+fn register_exit(events: &dyn EventServices, service: &'static IpmiService) -> Result<(), EfiError> {
+    if let Err(error) =
+        events.on_event_group_self_managed(efi::EVENT_GROUP_EXIT_BOOT_SERVICES.into(), Tpl::Notify, move |_| {
+            service.stop()
+        })
+    {
         service.stop();
         return Err(error.into());
     }
@@ -140,28 +137,36 @@ fn register_exit(bs: &impl BootServices, service: &'static IpmiService) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::rc::Rc;
+    use core::{
+        cell::{Cell, RefCell},
+        sync::atomic::{AtomicU64, Ordering},
+    };
     use patina::component::service::perf_timer::MockArchTimerFunctionality;
-    use patina::uefi::boot_services::MockBootServices;
+    use patina::component::service::uefi_services::{
+        event::{Event, EventError, MockEventServices},
+        protocol::{MockProtocolServices, ProtocolPtr},
+    };
+    use patina::component::{IntoComponent, service::IntoService};
 
     #[test]
     fn duplicate_provider_is_rejected_without_dereferencing_it() {
-        let mut bs = MockBootServices::new();
-        bs.expect_locate_protocol_unchecked().once().returning(|guid, registration| {
-            assert_eq!(*guid, IPMI_PROTOCOL_GUID.0);
-            assert!(registration.is_null());
-            Ok(core::ptr::dangling_mut::<core::ffi::c_void>())
+        let mut protocols = MockProtocolServices::new();
+        protocols.expect_locate_interface().once().returning(|guid| {
+            assert_eq!(guid, IPMI_PROTOCOL_GUID);
+            Ok(ProtocolPtr::from_raw(core::ptr::dangling_mut()).unwrap())
         });
-        assert_eq!(ensure_no_provider(&bs), Err(EfiError::AlreadyStarted));
+        assert_eq!(ensure_no_provider(&protocols), Err(EfiError::AlreadyStarted));
     }
 
     #[test]
     fn only_not_found_is_accepted_as_absence() {
         for (status, expected) in
-            [(efi::Status::NOT_FOUND, Ok(())), (efi::Status::DEVICE_ERROR, Err(EfiError::DeviceError))]
+            [(ProtocolError::NotFound, Ok(())), (ProtocolError::DeviceError, Err(EfiError::DeviceError))]
         {
-            let mut bs = MockBootServices::new();
-            bs.expect_locate_protocol_unchecked().once().returning(move |_, _| Err(status));
-            assert_eq!(ensure_no_provider(&bs), expected);
+            let mut protocols = MockProtocolServices::new();
+            protocols.expect_locate_interface().once().returning(move |_| Err(status));
+            assert_eq!(ensure_no_provider(&protocols), expected);
         }
     }
 
@@ -196,7 +201,8 @@ mod tests {
         storage.add_service(crate::service::tests::service().0);
         let result = ManageabilityComponent::<Platform>::new().entry_point(
             Service::mock(Box::new(MockArchTimerFunctionality::new())),
-            StandardBootServices::new_uninit(),
+            Service::mock(Box::new(MockEventServices::new())),
+            Service::mock(Box::new(MockProtocolServices::new())),
             &mut storage,
         );
         assert_eq!(result, Err(EfiError::AlreadyStarted));
@@ -205,20 +211,15 @@ mod tests {
     #[test]
     fn exit_boot_services_callback_stops_command_submission() {
         let service = Box::leak(Box::new(crate::service::tests::service().0));
-        let mut bs = MockBootServices::new();
-        bs.expect_create_event_ex::<&'static IpmiService>().once().returning(|kind, tpl, callback, context, guid| {
-            assert_eq!(kind, EventType::NOTIFY_SIGNAL);
-            assert_eq!(tpl, Tpl::NOTIFY);
-            assert_eq!(*guid, efi::EVENT_GROUP_EXIT_BOOT_SERVICES);
-            let event = core::ptr::dangling_mut::<core::ffi::c_void>();
-            // SAFETY: register_exit passed a live, boot-lifetime IpmiService
-            // as the context for this callback.
-            unsafe {
-                callback.unwrap()(event, context);
-            }
+        let mut events = MockEventServices::new();
+        events.expect_create_event_for_group().once().returning(|guid, tpl, mut callback| {
+            assert_eq!(tpl, Tpl::Notify);
+            assert_eq!(guid, efi::EVENT_GROUP_EXIT_BOOT_SERVICES);
+            let event = Event::from_raw(core::ptr::dangling_mut()).unwrap();
+            callback(event);
             Ok(event)
         });
-        register_exit(&bs, service).unwrap();
+        register_exit(&events, service).unwrap();
         assert_eq!(
             service.submit(crate::Request { netfn: 6, lun: 0, command: 1, data: &[] }, &mut []),
             Err(Error::Stopped)
@@ -228,14 +229,125 @@ mod tests {
     #[test]
     fn failed_event_registration_stops_the_unpublished_service() {
         let service = Box::leak(Box::new(crate::service::tests::service().0));
-        let mut bs = MockBootServices::new();
-        bs.expect_create_event_ex::<&'static IpmiService>()
-            .once()
-            .returning(|_, _, _, _, _| Err(efi::Status::OUT_OF_RESOURCES));
-        assert_eq!(register_exit(&bs, service), Err(EfiError::OutOfResources));
+        let mut events = MockEventServices::new();
+        events.expect_create_event_for_group().once().returning(|_, _, _| Err(EventError::Internal));
+        assert_eq!(register_exit(&events, service), Err(EfiError::Unsupported));
         assert_eq!(
             service.submit(crate::Request { netfn: 6, lun: 0, command: 1, data: &[] }, &mut []),
             Err(Error::Stopped)
         );
+    }
+
+    struct Platform;
+
+    impl ManageabilityInfo for Platform {
+        fn config() -> Result<crate::ManageabilityConfig, Error> {
+            Ok(crate::service::tests::platform_config())
+        }
+    }
+
+    struct TestService<T: ?Sized>(Box<T>);
+
+    impl<T: ?Sized + 'static> IntoService for TestService<T> {
+        fn register(self, storage: &mut Storage) {
+            let service: &'static T = Box::leak(self.0);
+            Self::register_service::<T>(storage, Box::leak(Box::new(service)));
+        }
+    }
+
+    fn add_platform_services(storage: &mut Storage, events: MockEventServices) {
+        let mut timer = MockArchTimerFunctionality::new();
+        timer.expect_perf_frequency().once().return_const(1_000_000u64);
+        timer.expect_cpu_count_start().once().return_const(0u64);
+        timer.expect_cpu_count_end().once().return_const(u64::MAX);
+        let ticks = AtomicU64::new(0);
+        timer.expect_cpu_count().returning(move || ticks.fetch_add(1, Ordering::Relaxed));
+        storage.add_service(TestService::<dyn ArchTimerFunctionality>(Box::new(timer)));
+        storage.add_service(TestService::<dyn EventServices>(Box::new(events)));
+        let mut protocols = MockProtocolServices::new();
+        protocols.expect_locate_interface().once().returning(|guid| {
+            assert_eq!(guid, IPMI_PROTOCOL_GUID);
+            Err(ProtocolError::NotFound)
+        });
+        storage.add_service(TestService::<dyn ProtocolServices>(Box::new(protocols)));
+    }
+
+    struct Consumer(Rc<Cell<bool>>);
+
+    #[component]
+    impl Consumer {
+        fn entry_point(self, ipmi: Service<dyn Ipmi>) -> Result<(), EfiError> {
+            assert_eq!(ipmi.selected().id, "a");
+            let response = ipmi.submit(crate::Request { netfn: 6, lun: 0, command: 1, data: &[] }, &mut [0; 32])?;
+            assert_eq!(response, crate::Response { completion_code: 0, data_len: 11 });
+            self.0.set(true);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn platform_dispatch_publishes_service_for_rust_consumers_and_stops_it_at_exit() {
+        let mut storage = Storage::new();
+        let consumed = Rc::new(Cell::new(false));
+        let mut consumer = Consumer(consumed.clone()).into_component();
+        let mut provider = ManageabilityComponent::<Platform>::new().into_component();
+        assert!(consumer.initialize(&mut storage));
+        assert!(provider.initialize(&mut storage));
+        assert_eq!(consumer.run(&mut storage), Ok(false));
+        assert_eq!(provider.run(&mut storage), Ok(false));
+
+        let callback = Rc::new(RefCell::new(None));
+        let callback_capture = callback.clone();
+        let mut events = MockEventServices::new();
+        events.expect_create_event_for_group().once().returning_st(move |guid, tpl, notify| {
+            assert_eq!(guid, efi::EVENT_GROUP_EXIT_BOOT_SERVICES);
+            assert_eq!(tpl, Tpl::Notify);
+            *callback_capture.borrow_mut() = Some(notify);
+            Ok(Event::from_raw(core::ptr::dangling_mut()).unwrap())
+        });
+        add_platform_services(&mut storage, events);
+
+        assert_eq!(provider.run(&mut storage), Ok(true));
+        assert_eq!(consumer.run(&mut storage), Ok(true));
+        assert!(consumed.get());
+        let ipmi = storage.get_service::<dyn Ipmi>().unwrap();
+        callback.borrow_mut().as_mut().unwrap()(Event::from_raw(core::ptr::dangling_mut()).unwrap());
+        assert_eq!(
+            ipmi.submit(crate::Request { netfn: 6, lun: 0, command: 1, data: &[] }, &mut [0; 32]),
+            Err(Error::Stopped)
+        );
+    }
+
+    #[test]
+    fn platform_dispatch_does_not_publish_service_when_exit_registration_fails() {
+        let mut storage = Storage::new();
+        let mut provider = ManageabilityComponent::<Platform>::new().into_component();
+        assert!(provider.initialize(&mut storage));
+        let mut events = MockEventServices::new();
+        events.expect_create_event_for_group().once().returning(|_, _, _| Err(EventError::Internal));
+        add_platform_services(&mut storage, events);
+
+        assert_eq!(provider.run(&mut storage), Err(EfiError::Unsupported));
+        assert!(storage.get_service::<dyn Ipmi>().is_none());
+    }
+
+    #[test]
+    fn protocol_installer_uses_injected_protocol_service() {
+        use patina::component::service::uefi_services::handle::Handle;
+
+        let mut storage = Storage::new();
+        let mut installer = IpmiProtocolInstaller::new().into_component();
+        assert!(installer.initialize(&mut storage));
+        assert_eq!(installer.run(&mut storage), Ok(false));
+        let mut protocols = MockProtocolServices::new();
+        protocols.expect_locate_interface().once().returning(|_| Err(ProtocolError::NotFound));
+        protocols.expect_install_interface().once().returning(|handle, guid, _| {
+            assert!(handle.is_none());
+            assert_eq!(guid, IPMI_PROTOCOL_GUID);
+            Ok(Handle::from_raw(core::ptr::dangling_mut()).unwrap())
+        });
+        storage.add_service(TestService::<dyn ProtocolServices>(Box::new(protocols)));
+        storage.add_service(crate::service::tests::service().0);
+        assert_eq!(installer.run(&mut storage), Ok(true));
     }
 }

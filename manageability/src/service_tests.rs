@@ -170,6 +170,10 @@ pub(crate) fn service() -> (IpmiService, Arc<AtomicU64>) {
     (IpmiService::discover(config(vec![endpoint("a", None, calls.clone())], vec!["a"]), clock()).unwrap(), calls)
 }
 
+pub(crate) fn platform_config() -> ManageabilityConfig {
+    config(vec![endpoint("a", None, Arc::new(AtomicU64::new(0)))], vec!["a"])
+}
+
 #[test]
 fn completion_code_is_not_a_transport_error() {
     let (service, calls) = service();
