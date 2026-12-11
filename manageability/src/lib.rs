@@ -10,8 +10,8 @@ pub mod protocol;
 pub mod service;
 mod transport;
 
-pub use component::{IpmiComponent, IpmiProtocolInstaller};
-pub use config::{Endpoint, EndpointId, Interface, IpmiConfig, IpmiInfo, Timeouts};
+pub use component::{IpmiProtocolInstaller, ManageabilityComponent};
+pub use config::{Endpoint, EndpointId, Interface, ManageabilityConfig, ManageabilityInfo, Timeouts};
 pub use service::{Availability, EndpointStatus, Error, Ipmi, Request, Response};
 
 /// Maximum complete local IPMI message, including transport-independent headers.

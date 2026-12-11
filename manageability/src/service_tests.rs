@@ -64,8 +64,8 @@ fn endpoint(id: &'static str, fail: Option<Error>, calls: Arc<AtomicU64>) -> End
     }
 }
 
-fn config(endpoints: Vec<Endpoint>, preference: Vec<EndpointId>) -> IpmiConfig {
-    IpmiConfig { endpoints, preference, timeouts: Timeouts { initialization_us: 1000, transaction_us: 1000 } }
+fn config(endpoints: Vec<Endpoint>, preference: Vec<EndpointId>) -> ManageabilityConfig {
+    ManageabilityConfig { endpoints, preference, timeouts: Timeouts { initialization_us: 1000, transaction_us: 1000 } }
 }
 
 fn clock() -> Box<dyn Clock> {

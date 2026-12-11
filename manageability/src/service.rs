@@ -11,7 +11,7 @@ pub(crate) mod tests;
 use crate::{
     MAX_MESSAGE,
     backend::Clock,
-    config::{EndpointId, Interface, IpmiConfig},
+    config::{EndpointId, Interface, ManageabilityConfig},
     transport::{self, Deadline, Transport},
 };
 
@@ -99,11 +99,11 @@ impl IpmiService {
     /// Probes every supplied candidate, then selects only from the preference
     /// list. Initialization has one deadline per endpoint, shared by setup and
     /// probing. No request is retried on another interface.
-    pub fn discover(config: IpmiConfig, clock: Box<dyn Clock>) -> Result<Self, Error> {
+    pub fn discover(config: ManageabilityConfig, clock: Box<dyn Clock>) -> Result<Self, Error> {
         Self::discover_inner(config, clock).inspect_err(|error| log::error!("IPMI discovery failed: {error:?}"))
     }
 
-    fn discover_inner(config: IpmiConfig, clock: Box<dyn Clock>) -> Result<Self, Error> {
+    fn discover_inner(config: ManageabilityConfig, clock: Box<dyn Clock>) -> Result<Self, Error> {
         config.validate()?;
         let mut endpoints = Vec::with_capacity(config.endpoints.len());
         let mut transports = Vec::with_capacity(config.endpoints.len());

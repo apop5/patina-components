@@ -3,7 +3,7 @@
 use crate::{
     Error, Ipmi,
     backend::Clock,
-    config::IpmiInfo,
+    config::ManageabilityInfo,
     protocol::{IPMI_PROTOCOL_GUID, ProtocolWrapper},
     service::IpmiService,
 };
@@ -22,16 +22,16 @@ use patina::{
     },
 };
 
-/// Platforms explicitly register this component with their IpmiInfo type.
-pub struct IpmiComponent<P: IpmiInfo>(PhantomData<P>);
+/// Early-DXE provider; requires boot services, an allocator, and an architectural timer service.
+pub struct ManageabilityComponent<P: ManageabilityInfo>(PhantomData<P>);
 
-impl<P: IpmiInfo> Default for IpmiComponent<P> {
+impl<P: ManageabilityInfo> Default for ManageabilityComponent<P> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<P: IpmiInfo> IpmiComponent<P> {
+impl<P: ManageabilityInfo> ManageabilityComponent<P> {
     pub const fn new() -> Self {
         Self(PhantomData)
     }
@@ -74,7 +74,7 @@ fn ensure_no_provider(bs: &impl BootServices) -> Result<(), EfiError> {
 }
 
 #[component]
-impl<P: IpmiInfo> IpmiComponent<P> {
+impl<P: ManageabilityInfo> ManageabilityComponent<P> {
     fn entry_point(
         self,
         timer: Service<dyn ArchTimerFunctionality>,
@@ -95,7 +95,7 @@ impl<P: IpmiInfo> IpmiComponent<P> {
             storage.add_service(service);
             Ok(())
         })();
-        result.inspect_err(|error| log::error!("IPMI component initialization failed: {error:?}"))
+        result.inspect_err(|error| log::error!("Manageability component initialization failed: {error:?}"))
     }
 }
 
@@ -187,14 +187,14 @@ mod tests {
     #[test]
     fn duplicate_rust_service_is_rejected_before_platform_resources_are_acquired() {
         struct Platform;
-        impl IpmiInfo for Platform {
-            fn config() -> Result<crate::IpmiConfig, Error> {
+        impl ManageabilityInfo for Platform {
+            fn config() -> Result<crate::ManageabilityConfig, Error> {
                 panic!("duplicate provider must not acquire platform resources");
             }
         }
         let mut storage = Storage::new();
         storage.add_service(crate::service::tests::service().0);
-        let result = IpmiComponent::<Platform>::new().entry_point(
+        let result = ManageabilityComponent::<Platform>::new().entry_point(
             Service::mock(Box::new(MockArchTimerFunctionality::new())),
             StandardBootServices::new_uninit(),
             &mut storage,

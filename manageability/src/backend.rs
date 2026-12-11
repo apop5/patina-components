@@ -77,6 +77,49 @@ mod tests {
             assert!(matches!(result, Err(Error::InvalidConfig)));
         }
     }
+
+    #[test]
+    fn kcs_directional_registers_match_edk2_hardware_information() {
+        let mut data = [0x11u8, 0x22, 0x33, 0x44];
+        let addresses = core::array::from_fn(|i| (&raw mut data[i]) as usize);
+        // SAFETY: All four addresses belong to a live, exclusively owned byte allocation.
+        let mut registers =
+            unsafe { KcsRegisterWindow::new(addresses, AccessWidth::Byte, AddressSpace::Mmio) }.unwrap();
+        assert_eq!(registers.read(0), Ok(0x22));
+        assert_eq!(registers.read(1), Ok(0x44));
+        registers.write(0, 0xaa).unwrap();
+        registers.write(1, 0x61).unwrap();
+        assert_eq!(data, [0xaa, 0x22, 0x61, 0x44]);
+        assert_eq!(registers.read(2), Err(Error::InvalidConfig));
+        assert_eq!(registers.write(2, 0), Err(Error::InvalidConfig));
+    }
+
+    #[test]
+    fn kcs_directional_registers_allow_shared_addresses_and_reject_invalid_ones() {
+        let mut data = [0u8; 2];
+        let data_address = (&raw mut data[0]) as usize;
+        let status_address = (&raw mut data[1]) as usize;
+        // SAFETY: Read/write aliases represent the same exclusively owned test registers.
+        let mut registers = unsafe {
+            KcsRegisterWindow::new(
+                [data_address, data_address, status_address, status_address],
+                AccessWidth::Byte,
+                AddressSpace::Mmio,
+            )
+        }
+        .unwrap();
+        registers.write(0, 0x18).unwrap();
+        registers.write(1, 0x61).unwrap();
+        assert_eq!(registers.read(0), Ok(0x18));
+        assert_eq!(registers.read(1), Ok(0x61));
+        for i in 0..4 {
+            let mut addresses = [data_address; 4];
+            addresses[i] = 0;
+            // SAFETY: Invalid MMIO addresses are rejected before accessing hardware.
+            let result = unsafe { KcsRegisterWindow::new(addresses, AccessWidth::Byte, AddressSpace::Mmio) };
+            assert!(matches!(result, Err(Error::InvalidConfig)));
+        }
+    }
 }
 
 /// Byte-oriented logical registers: data=0, control/status=1, flags=2 (SMIC).
@@ -144,6 +187,44 @@ pub struct RegisterWindow {
     addresses: Box<[usize]>,
     width: AccessWidth,
     space: AddressSpace,
+}
+
+/// KCS registers with independent read/write addresses, matching EDK II's
+/// MANAGEABILITY_TRANSPORT_KCS_HARDWARE_INFO semantics.
+pub struct KcsRegisterWindow(RegisterWindow);
+
+impl KcsRegisterWindow {
+    /// Addresses are ordered as data-in, data-out, command, status. Shared
+    /// data-in/data-out and command/status addresses are supported.
+    /// IoBaseAddress is not used to infer any of the four register addresses.
+    ///
+    /// # Safety
+    ///
+    /// Every address must satisfy `RegisterWindow::from_addresses`'s mapping,
+    /// access-width, lifetime, and exclusive-ownership requirements. PEI must
+    /// have stopped accessing the interface before ownership transfers to DXE.
+    pub unsafe fn new(addresses: [usize; 4], width: AccessWidth, space: AddressSpace) -> Result<Self, Error> {
+        // SAFETY: The caller guarantees the RegisterWindow hardware contract.
+        unsafe { RegisterWindow::from_addresses(&addresses, width, space) }.map(Self)
+    }
+}
+
+impl Registers for KcsRegisterWindow {
+    fn read(&mut self, register: u8) -> Result<u8, Error> {
+        match register {
+            0 => self.0.read(1),
+            1 => self.0.read(3),
+            _ => Err(Error::InvalidConfig),
+        }
+    }
+
+    fn write(&mut self, register: u8, value: u8) -> Result<(), Error> {
+        match register {
+            0 => self.0.write(0, value),
+            1 => self.0.write(2, value),
+            _ => Err(Error::InvalidConfig),
+        }
+    }
 }
 
 impl RegisterWindow {

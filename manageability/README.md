@@ -1,6 +1,7 @@
-# Patina IPMI
+# Patina Manageability
 
-`patina_ipmi` is a `no_std`, boot-services-only IPMI component. It implements KCS, SMIC, BT, SSIF, and direct IPMB,
+`patina_manageability` is a `no_std`, early-DXE, boot-services-only manageability component.
+Its current implementation provides IPMI over KCS, SMIC, BT, SSIF, and direct IPMB,
 publishes a Rust `Ipmi` service, and optionally installs EDK II's `MdeModulePkg` `IPMI_PROTOCOL`.
 
 This is not the distinct Intel `IpmiTransportProtocol` or an SMM provider. LAN, RMCP/RMCP+, serial/modem,
@@ -8,7 +9,7 @@ ACPI/SMBIOS discovery, and OS-facing ACPI/SMBIOS table generation are outside it
 
 ## Platform integration
 
-Implement `IpmiInfo` and explicitly register `IpmiComponent::<Platform>::new()` in the platform's component list.
+Implement `ManageabilityInfo` and explicitly register `ManageabilityComponent::<Platform>::new()` in the platform's component list.
 Register `IpmiProtocolInstaller::new()` as well when C drivers need `IPMI_PROTOCOL`. Both components implement Patina's
 `IntoComponent` trait. Configuration follows the platform-owned, opt-in model of Patina's `CpuInfo`; it requires
 neither changes to DXE Core nor a PEI IPMI HOB.
@@ -19,22 +20,22 @@ neither changes to DXE Core nor a PEI IPMI HOB.
 extern crate alloc;
 use alloc::{boxed::Box, vec};
 use patina::component::IntoComponent;
-use patina_ipmi::{
-    Error, Endpoint, IpmiComponent, IpmiConfig, IpmiInfo, IpmiProtocolInstaller, Timeouts,
+use patina_manageability::{
+    Error, Endpoint, ManageabilityComponent, ManageabilityConfig, ManageabilityInfo, IpmiProtocolInstaller, Timeouts,
     backend::{AccessWidth, AddressSpace, RegisterWindow},
 };
 
 struct Platform;
 
-impl IpmiInfo for Platform {
-    fn config() -> Result<IpmiConfig, Error> {
+impl ManageabilityInfo for Platform {
+    fn config() -> Result<ManageabilityConfig, Error> {
         // Example only: the platform must establish ownership and I/O decode.
         // SAFETY: On this example x64 platform, KCS owns ports 0xca2 and 0xca3,
         // byte accesses are supported, and no other agent accesses this window.
         let registers = unsafe {
             RegisterWindow::new(0xca2, 1, 2, AccessWidth::Byte, AddressSpace::IoPort)?
         };
-        Ok(IpmiConfig {
+        Ok(ManageabilityConfig {
             endpoints: vec![Endpoint::Kcs { id: "bmc-kcs", registers: Box::new(registers) }],
             preference: vec!["bmc-kcs"],
             timeouts: Timeouts::default(),
@@ -42,16 +43,110 @@ impl IpmiInfo for Platform {
     }
 }
 
-let provider = IpmiComponent::<Platform>::new().into_component();
+let provider = ManageabilityComponent::<Platform>::new().into_component();
 let c_adapter = IpmiProtocolInstaller::new().into_component();
 // Add provider and c_adapter to the platform's ComponentInfo::components list.
 # let _ = (provider, c_adapter);
 ```
 
-`IpmiInfo::config()` transfers ownership of endpoint resources and is called once when the registered component
+`ManageabilityInfo::config()` transfers ownership of endpoint resources and is called once when the registered component
 dispatches. Register exactly one provider. Disable other DXE IPMI providers before enabling this component.
 An existing Rust `Ipmi` service or `IPMI_PROTOCOL` causes initialization to fail before hardware probing. Platforms must also prevent
 unadvertised access by other Rust components, SMM drivers, or other agents.
+
+## EDK II PEI-to-DXE compatibility
+
+Compatibility here means retaining EDK II ManageabilityPkg's PEI implementation and replacing its **DXE IPMI
+provider**, not running this component as a PEIM or implementing every protocol in ManageabilityPkg.
+The reference contracts were checked against edk2 commit
+[`9816c5cd6d79895342b19886afc0160878b71f4c`](https://github.com/tianocore/edk2/tree/9816c5cd6d79895342b19886afc0160878b71f4c/ManageabilityPkg).
+
+- The [IPMI PEIM](https://github.com/tianocore/edk2/blob/9816c5cd6d79895342b19886afc0160878b71f4c/ManageabilityPkg/Universal/IpmiProtocol/Pei/IpmiPpi.c)
+  publishes `PEI_IPMI_PPI` (`a9731431-d968-4277-b752-a3a9a6ae1898`) for PEI callers.
+  The [DXE provider](https://github.com/tianocore/edk2/blob/9816c5cd6d79895342b19886afc0160878b71f4c/ManageabilityPkg/Universal/IpmiProtocol/Dxe/IpmiProtocol.c)
+  independently acquires and initializes its transport and publishes `IPMI_PROTOCOL`.
+  There is no standard IPMI HOB or transport-session handoff between these providers. Patina likewise creates
+  its own transport; it neither locates a PEI PPI in DXE nor dereferences PEI allocations or function pointers.
+- Keep the IPMI PEIM and its PEI consumers enabled. Remove the competing DXE IPMI provider while retaining any
+  desired DXE consumers of `IPMI_PROTOCOL`. In upstream's include, `PcdManageabilityDxeIpmiEnable` also gates
+  `IpmiBlobTransferDxe`; preserve desired consumers explicitly rather than assuming they remain enabled.
+  Keep PEI configuration and `ManageabilityInfo` sourced from the same platform hardware description.
+- PEI transactions must finish before DXE takes exclusive ownership. Keep chipset decode and MMIO mappings valid.
+  KCS initialization drains idle output or aborts a stale host transaction; it does not reset the BMC.
+  SSIF requires PEI to consume its final response: there is no generic sequence-based way to distinguish a late
+  PEI response from a new identical DXE request. Do not rely on discovery to make an unquiesced interface safe.
+- BMC state survives the transition. In particular, a watchdog configured by `FrbPei` is not stopped or maintained
+  automatically. The platform must budget discovery time and maintain or transition watchdog policy explicitly.
+  The default initialization budget is five seconds **per candidate**, and every candidate is probed before
+  publication; registration alone does not guarantee a watchdog deadline.
+- Serial IPMI, MCTP, PLDM, and SMM/Standalone MM providers are not implemented here. Any retained SMM provider
+  must use a separate interface or platform arbitration; duplicate-DXE detection cannot prevent SMM contention.
+
+### Hardware configuration mapping
+
+Upstream's common IPMI setup uses `PcdIpmiKcsIoBaseAddress` plus the IPMI register offsets for KCS, and
+`PcdIpmiSsifSmbusSlaveAddr` for SSIF. These are platform configuration inputs, not values that DXE should discover
+by scanning or by reading a PEI transport token.
+
+`KcsRegisterWindow` supports the independent register roles in
+`MANAGEABILITY_TRANSPORT_KCS_HARDWARE_INFO`, including platforms with different read/write addresses:
+
+```rust,no_run
+use patina_manageability::{
+    Error,
+    backend::{AccessWidth, AddressSpace, KcsRegisterWindow},
+};
+
+// Supply the same four addresses used by PEI, after establishing DXE ownership.
+unsafe fn kcs_from_platform(
+    data_in: usize, data_out: usize, command: usize, status: usize, memory_map: bool,
+) -> Result<KcsRegisterWindow, Error> {
+    let space = if memory_map { AddressSpace::Mmio } else { AddressSpace::IoPort };
+    // SAFETY: The caller guarantees decoded/mapped, exclusively owned byte registers
+    // that remain valid until ExitBootServices, and PEI has stopped accessing them.
+    unsafe {
+        KcsRegisterWindow::new([data_in, data_out, command, status], AccessWidth::Byte, space)
+    }
+}
+```
+
+Box this backend in `Endpoint::Kcs`. Data-in means host writes; data-out means host reads. Command is written
+and status is read. `IoBaseAddress` is not used to override the explicit addresses. A regular `RegisterWindow`
+remains sufficient when data-in/data-out and command/status share addresses. For MMIO the platform supplies
+mapped addresses; `MemoryMap = TRUE` alone does not establish a mapping.
+
+For SSIF, edk2's `BmcSlaveAddress` is decoded with `SMBUS_LIB_SLAVE_ADDRESS`, whereas `Endpoint::Ssif::address`
+is already seven-bit. Apply `((bmc_slave_address >> 1) & 0x7f) as u8` before constructing the endpoint
+(for example, edk2 `0x40` becomes `0x20`). Normal configuration validation then rejects reserved addresses.
+The controller must be reacquired for DXE; the PEI SMBus PPI is not a usable DXE backend.
+
+### Early-DXE dependency and publication order
+
+| Dependency | Required availability and effect |
+|------------|----------------------------------|
+| Allocator | Must be initialized before dispatch: configuration, transports, and boot-lifetime services allocate memory. |
+| `StandardBootServices` | Patina's initialized boot services are required for duplicate-provider lookup and the ExitBootServices event; the installer also needs protocol installation. |
+| `Service<dyn ArchTimerFunctionality>` | Hard dependency of the provider, supplied through Patina storage. No EFI timer architectural protocol or `Stall` lookup is used. The timer must advance, have nonzero frequency, count upward, and expose range `0..=u64::MAX`; unsupported layouts fail explicitly. |
+| KCS/BT/SMIC registers | Platform-owned, decoded I/O or mapped MMIO; no additional UEFI transport protocol is required by these backends. |
+| SSIF/IPMB controller | A platform adapter must be ready when `ManageabilityInfo::config()` runs. A polling controller implementation can avoid DXE protocol dependencies; an adapter wrapping SMBus/I2C protocols cannot run before those providers exist. |
+| Logger | Configure firmware logging before dispatch to retain initialization and per-endpoint diagnostics. |
+| `IpmiProtocolInstaller` | Depends on `Service<dyn Ipmi>` and boot services. It publishes the unchanged `IPMI_PROTOCOL` only after discovery succeeds. |
+
+Register the provider and optional installer in the platform's early component list, before consumers. Patina
+dependency injection still requires initialized boot services and the architectural timer service; list order
+does not bypass these prerequisites. Platform-only backend dependencies are not automatically tracked by the
+provider's entry-point signature. If an adapter needs a later protocol, arrange its readiness before dispatch
+or choose an early polling backend; acquisition errors must be returned, not hidden by fallback configuration.
+The normal order is core allocator/boot-services/timer readiness, platform hardware readiness, discovery and Rust
+service publication, C protocol installation, then consumers. No runtime services, PCI enumeration, SMBIOS,
+ACPI, or existing IPMI protocol is required for a directly configured KCS interface.
+
+### Naming migration
+
+The former `ipmi` directory and `patina_ipmi` crate are now `manageability` and `patina_manageability`.
+Update Rust integration to `ManageabilityComponent`, `ManageabilityInfo`, and `ManageabilityConfig`.
+The IPMI-specific Rust service, request/response API, and `IpmiProtocolInstaller` keep their names.
+The C protocol GUID, calling convention, and layout are unchanged.
 
 ### Multiple KCS windows and non-adjacent registers
 
@@ -62,15 +157,15 @@ logical register independently, including descending or nonuniform mappings. For
 ```rust,no_run
 extern crate alloc;
 use alloc::{boxed::Box, vec, vec::Vec};
-use patina_ipmi::{
-    Error, Endpoint, IpmiConfig, IpmiInfo, Timeouts,
+use patina_manageability::{
+    Error, Endpoint, ManageabilityConfig, ManageabilityInfo, Timeouts,
     backend::{AccessWidth, AddressSpace, RegisterWindow},
 };
 
 struct MultiWindowPlatform;
 
-impl IpmiInfo for MultiWindowPlatform {
-    fn config() -> Result<IpmiConfig, Error> {
+impl ManageabilityInfo for MultiWindowPlatform {
+    fn config() -> Result<ManageabilityConfig, Error> {
         let mut endpoints = Vec::new();
         for (id, data, status_command) in [
             ("kcs-0", 0xca2, 0xca3),
@@ -87,7 +182,7 @@ impl IpmiInfo for MultiWindowPlatform {
             };
             endpoints.push(Endpoint::Kcs { id, registers: Box::new(registers) });
         }
-        Ok(IpmiConfig {
+        Ok(ManageabilityConfig {
             endpoints,
             preference: vec!["kcs-0", "kcs-1", "kcs-2", "kcs-3"],
             timeouts: Timeouts::default(),
@@ -111,21 +206,21 @@ BT register window. For MMIO, supply a mapped base, the appropriate spacing/acce
 extern crate alloc;
 use alloc::{boxed::Box, vec};
 use patina::component::IntoComponent;
-use patina_ipmi::{
-    Error, Endpoint, IpmiComponent, IpmiConfig, IpmiInfo, IpmiProtocolInstaller, Timeouts,
+use patina_manageability::{
+    Error, Endpoint, ManageabilityComponent, ManageabilityConfig, ManageabilityInfo, IpmiProtocolInstaller, Timeouts,
     backend::{AccessWidth, AddressSpace, RegisterWindow},
 };
 
 struct BtPlatform;
 
-impl IpmiInfo for BtPlatform {
-    fn config() -> Result<IpmiConfig, Error> {
+impl ManageabilityInfo for BtPlatform {
+    fn config() -> Result<ManageabilityConfig, Error> {
         // SAFETY: On this example x64 platform, BT exclusively owns control
         // port 0xe4 and data port 0xe5, with byte accesses and I/O decode enabled.
         let registers = unsafe {
             RegisterWindow::new(0xe4, 1, 2, AccessWidth::Byte, AddressSpace::IoPort)?
         };
-        Ok(IpmiConfig {
+        Ok(ManageabilityConfig {
             endpoints: vec![Endpoint::Bt { id: "bmc-bt", registers: Box::new(registers) }],
             preference: vec!["bmc-bt"],
             timeouts: Timeouts::default(),
@@ -133,7 +228,7 @@ impl IpmiInfo for BtPlatform {
     }
 }
 
-let provider = IpmiComponent::<BtPlatform>::new().into_component();
+let provider = ManageabilityComponent::<BtPlatform>::new().into_component();
 let c_adapter = IpmiProtocolInstaller::new().into_component();
 // Add provider and c_adapter to the platform's ComponentInfo::components list.
 # let _ = (provider, c_adapter);
@@ -150,8 +245,8 @@ extern crate alloc;
 use alloc::{boxed::Box, vec};
 use core::marker::PhantomData;
 use patina::component::IntoComponent;
-use patina_ipmi::{
-    Error, Endpoint, IpmiComponent, IpmiConfig, IpmiInfo, IpmiProtocolInstaller, Timeouts,
+use patina_manageability::{
+    Error, Endpoint, ManageabilityComponent, ManageabilityConfig, ManageabilityInfo, IpmiProtocolInstaller, Timeouts,
     backend::Smbus,
 };
 
@@ -161,10 +256,10 @@ trait PlatformSmbus: Smbus + Sized + 'static {
 
 struct SsifPlatform<B>(PhantomData<B>);
 
-impl<B: PlatformSmbus> IpmiInfo for SsifPlatform<B> {
-    fn config() -> Result<IpmiConfig, Error> {
+impl<B: PlatformSmbus> ManageabilityInfo for SsifPlatform<B> {
+    fn config() -> Result<ManageabilityConfig, Error> {
         let bus = B::acquire()?;
-        Ok(IpmiConfig {
+        Ok(ManageabilityConfig {
             endpoints: vec![Endpoint::Ssif {
                 id: "bmc-ssif",
                 bus: Box::new(bus),
@@ -177,7 +272,7 @@ impl<B: PlatformSmbus> IpmiInfo for SsifPlatform<B> {
 }
 
 fn register_components<B: PlatformSmbus>() {
-    let provider = IpmiComponent::<SsifPlatform<B>>::new().into_component();
+    let provider = ManageabilityComponent::<SsifPlatform<B>>::new().into_component();
     let c_adapter = IpmiProtocolInstaller::new().into_component();
     // Add provider and c_adapter to the platform's ComponentInfo::components list.
 #   let _ = (provider, c_adapter);
@@ -236,7 +331,7 @@ Consumers request `Service<dyn Ipmi>` through Patina dependency injection:
 
 ```rust,no_run
 use patina::component::service::Service;
-use patina_ipmi::{Error, Ipmi, Request, Response};
+use patina_manageability::{Error, Ipmi, Request, Response};
 
 fn device_id(ipmi: Service<dyn Ipmi>) -> Result<Response, Error> {
     let mut payload = [0u8; 32];
@@ -280,10 +375,10 @@ response-size query.
 ## Validation
 
 ```text
-cargo test -p patina_ipmi
-cargo clippy -p patina_ipmi --all-targets --all-features -- -D warnings
-cargo check -p patina_ipmi --target x86_64-unknown-uefi --features ci_features
-cargo check -p patina_ipmi --target aarch64-unknown-uefi --features ci_features
+cargo test -p patina_manageability
+cargo clippy -p patina_manageability --all-targets --all-features -- -D warnings
+cargo check -p patina_manageability --target x86_64-unknown-uefi --features ci_features
+cargo check -p patina_manageability --target aarch64-unknown-uefi --features ci_features
 cargo fmt --all -- --check
 ```
 

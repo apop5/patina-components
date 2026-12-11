@@ -61,14 +61,14 @@ impl Default for Timeouts {
     }
 }
 
-pub struct IpmiConfig {
+pub struct ManageabilityConfig {
     pub endpoints: Vec<Endpoint>,
     /// Only these endpoints, in this order, may be selected.
     pub preference: Vec<EndpointId>,
     pub timeouts: Timeouts,
 }
 
-impl IpmiConfig {
+impl ManageabilityConfig {
     pub fn validate(&self) -> Result<(), Error> {
         if self.endpoints.is_empty()
             || self.preference.is_empty()
@@ -108,8 +108,8 @@ fn valid_address(address: u8) -> bool {
     (0x08..=0x77).contains(&address)
 }
 
-/// Platform opt-in: register `IpmiComponent::<Platform>::new()` and the optional
+/// Platform opt-in: register `ManageabilityComponent::<Platform>::new()` and the optional
 /// `IpmiProtocolInstaller`. Resource ownership transfers to the component once.
-pub trait IpmiInfo: 'static {
-    fn config() -> Result<IpmiConfig, Error>;
+pub trait ManageabilityInfo: 'static {
+    fn config() -> Result<ManageabilityConfig, Error>;
 }

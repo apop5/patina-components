@@ -23,7 +23,7 @@ Based on this evaluation, other components might move to this repository in the 
 
 | Crate | Description |
 |-------|-------------|
-| [patina_ipmi](ipmi/README.md) | Platform-configured local IPMI transports, Rust service, and EDK II protocol compatibility |
+| [patina_manageability](manageability/README.md) | Early-DXE manageability component with local IPMI transports and EDK II PEI-to-DXE compatibility |
 
 ## Resources
 

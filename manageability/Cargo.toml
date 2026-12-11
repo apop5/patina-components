@@ -1,6 +1,6 @@
 [package]
-name = "patina_ipmi"
-description = "Platform-configured local IPMI transports and services for Patina"
+name = "patina_manageability"
+description = "Platform-configured manageability component with local IPMI transports and services for Patina"
 version = "0.0.1"
 license.workspace = true
 edition.workspace = true
